@@ -1,0 +1,347 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# # av 19 dropped the `metadata_errors` argument faster-whisper 1.2 opens audio with. torch comes
+# # from the CUDA 12 index so that it shares cuBLAS and cuDNN with CTranslate2; torchaudio and
+# # torchcodec are the releases built for that torch.
+# dependencies = [
+#   "faster-whisper", "av<19", "nvidia-cublas-cu12", "nvidia-cudnn-cu12==9.*",
+#   "pyannote.audio>=4", "torch==2.11.0", "torchaudio==2.11.0", "torchcodec==0.11.*",
+# ]
+# [[tool.uv.index]]
+# name = "pytorch-cu126"
+# url = "https://download.pytorch.org/whl/cu126"
+# explicit = true
+# [tool.uv.sources]
+# torch = { index = "pytorch-cu126" }
+# torchaudio = { index = "pytorch-cu126" }
+# ///
+"""An OpenAI-compatible speech-to-text endpoint over faster-whisper, for moac's `speech` kind.
+
+POST /v1/audio/transcriptions takes the multipart fields `file`, `language`, `prompt` and
+`response_format` (json, text, verbose_json, diarized_json); GET /v1/models names the loaded
+model. One model, loaded at start; one request at a time; Silero VAD drops what is not speech
+before decoding, so silence yields no segments rather than invented ones. Audio longer than
+BATCHED_FROM is decoded in batches.
+
+`diarized_json` splits the segments at each change of voice, found by a pyannote pipeline
+(`--diarization`, loaded at the first such request), and labels each voice: with the name of a
+`known_speaker_names[]` entry whose `known_speaker_references[]` clip (a data URL) it matches,
+else with a letter. A name may come with several clips.
+"""
+
+import argparse
+import base64
+import bisect
+import contextlib
+import io
+import json
+import os
+import string
+import sys
+import time
+from email.parser import BytesParser
+from email.policy import HTTP
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any
+
+LIBS_VAR = "LD_LIBRARY_PATH"
+RATE = 16_000
+BATCHED_FROM = 60.0
+BATCH = 16
+# the least cosine similarity between a voice heard and a named voice for it to take the name
+MATCH = 0.5
+
+
+class Refused(Exception):
+    """A request this server cannot answer as asked: a 400."""
+
+
+def _with_cuda_libs() -> None:
+    """ctranslate2 loads cuBLAS and cuDNN by soname, so the wheels' lib dirs have to be on the
+    loader's path from process start: re-exec once with them prepended."""
+    import nvidia.cublas.lib
+    import nvidia.cudnn.lib
+
+    dirs = [nvidia.cublas.lib.__path__[0], nvidia.cudnn.lib.__path__[0]]
+    current = os.environ.get(LIBS_VAR, "")
+    if all(d in current.split(":") for d in dirs):
+        return
+    os.environ[LIBS_VAR] = ":".join([*dirs, *filter(None, [current])])
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+def _fields(content_type: str, body: bytes) -> dict[str, list[bytes]]:
+    head = f"Content-Type: {content_type}\r\n\r\n".encode()
+    message = BytesParser(policy=HTTP).parsebytes(head + body)
+    fields: dict[str, list[bytes]] = {}
+    for part in message.iter_parts():
+        name = str(part.get_param("name", header="content-disposition"))
+        fields.setdefault(name, []).append(part.get_payload(decode=True))
+    return fields
+
+
+def _speaker_at(
+    turns: list[tuple[float, float, str]], starts: list[float], t: float
+) -> str:
+    """The voice of the turn around `t`, else of the nearest one; turns sorted, disjoint."""
+    i = bisect.bisect_right(starts, t) - 1
+    near = [turns[j] for j in (i, i + 1) if 0 <= j < len(turns)]
+    if not near:
+        return ""
+    return min(near, key=lambda turn: max(turn[0] - t, t - turn[1], 0.0))[2]
+
+
+def _by_voice(segments: list[Any], turns: list[tuple[float, float, str]]) -> list[dict]:
+    """Each segment split into runs of words of one voice."""
+    starts = [turn[0] for turn in turns]
+    rows = []
+    for s in segments:
+        runs: list[tuple[str, list[Any]]] = []
+        for w in s.words or ():
+            who = _speaker_at(turns, starts, (w.start + w.end) / 2)
+            if runs and runs[-1][0] == who:
+                runs[-1][1].append(w)
+            else:
+                runs.append((who, [w]))
+        rows += [
+            {
+                "start": ws[0].start,
+                "end": ws[-1].end,
+                "speaker": who,
+                "text": "".join(w.word for w in ws).strip(),
+            }
+            for who, ws in runs
+        ]
+    return rows
+
+
+class Ears:
+    def __init__(
+        self, model: str, device: str, compute_type: str, diarization: str
+    ) -> None:
+        from faster_whisper import BatchedInferencePipeline, WhisperModel
+
+        self.name, self.device, self.diarization = model, device, diarization
+        self.whisper = WhisperModel(model, device=device, compute_type=compute_type)
+        self.batched = BatchedInferencePipeline(self.whisper)
+        self._voices: Any = None
+
+    def transcribe(
+        self, audio: Any, language: str, prompt: str, words: bool
+    ) -> tuple[list, Any]:
+        options: dict[str, Any] = {
+            "language": language or None,
+            "initial_prompt": prompt or None,
+            "vad_filter": True,
+            "word_timestamps": words,
+        }
+        if len(audio) > BATCHED_FROM * RATE:
+            segments, info = self.batched.transcribe(audio, batch_size=BATCH, **options)
+        else:
+            segments, info = self.whisper.transcribe(audio, **options)
+        return list(segments), info
+
+    def voices(self, audio: Any, **options: Any) -> Any:
+        """pyannote's diarization of `audio`: turns per voice and an embedding per voice."""
+        import torch
+
+        if self._voices is None:
+            if not self.diarization:
+                raise Refused("no diarization pipeline loaded (--diarization)")
+            from pyannote.audio import Pipeline
+
+            pipeline = Pipeline.from_pretrained(self.diarization)
+            if pipeline is None:
+                raise RuntimeError(
+                    f"{self.diarization} did not load: a gated model needs HF_TOKEN"
+                )
+            self._voices = pipeline.to(torch.device(self.device))
+        return self._voices(
+            {"waveform": torch.from_numpy(audio)[None], "sample_rate": RATE}, **options
+        )
+
+    def names(
+        self, heard: Any, named: list[tuple[str, Any]]
+    ) -> dict[str, tuple[str, float]]:
+        """The name each voice of `heard` is most like, one voice per name, with the cosine
+        similarity of their embeddings."""
+        import numpy as np
+        from scipy.optimize import linear_sum_assignment
+
+        clips: dict[str, list[Any]] = {}
+        for name, clip in named:
+            embeddings = self.voices(clip, num_speakers=1).speaker_embeddings
+            for embedding in embeddings if embeddings is not None else ():
+                clips.setdefault(name, []).append(embedding)
+        if not clips or heard.speaker_embeddings is None:
+            return {}
+
+        def unit(v: Any) -> Any:
+            return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+        known = unit(np.stack([unit(np.stack(v)).mean(0) for v in clips.values()]))
+        similar = np.nan_to_num(unit(heard.speaker_embeddings) @ known.T, nan=-1.0)
+        labels, names = heard.speaker_diarization.labels(), list(clips)
+        return {
+            labels[r]: (names[c], float(similar[r, c]))
+            for r, c in zip(*linear_sum_assignment(-similar))
+        }
+
+    def diarized(
+        self, audio: Any, segments: list[Any], named: list[tuple[str, Any]]
+    ) -> list[dict]:
+        heard = self.voices(audio)
+        turns = [
+            (turn.start, turn.end, label)
+            for turn, _, label in heard.exclusive_speaker_diarization.itertracks(
+                yield_label=True
+            )
+        ]
+        rows = _by_voice(segments, turns)
+        names = self.names(heard, named)
+        letters = iter(string.ascii_uppercase)
+        label: dict[str, str] = {}
+        for r in rows:
+            if r["speaker"] not in label:
+                name, similar = names.get(r["speaker"], ("", -1.0))
+                label[r["speaker"]] = name if similar >= MATCH else next(letters)
+            r["speaker"] = label[r["speaker"]]
+        if names:
+            print(
+                "voices like the named: "
+                + ", ".join(
+                    f"{label.get(raw, raw)} ~ {name} {similar:.2f}"
+                    for raw, (name, similar) in names.items()
+                ),
+                flush=True,
+            )
+        return rows
+
+
+def _handler(ears: Ears) -> type[BaseHTTPRequestHandler]:
+    from faster_whisper import decode_audio
+
+    def decoded(data: bytes) -> Any:
+        return decode_audio(io.BytesIO(data), sampling_rate=RATE)
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: bytes, kind: str = "application/json") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with contextlib.suppress(ConnectionError):
+                self.wfile.write(body)
+
+        def _error(self, code: int, message: str) -> None:
+            self._send(code, json.dumps({"error": {"message": message}}).encode())
+
+        def do_GET(self) -> None:
+            if self.path.rstrip("/") != "/v1/models":
+                return self._error(404, f"no route {self.path}")
+            listing = {"object": "list", "data": [{"id": ears.name, "object": "model"}]}
+            self._send(200, json.dumps(listing).encode())
+
+        def do_POST(self) -> None:
+            if self.path.rstrip("/") != "/v1/audio/transcriptions":
+                return self._error(404, f"no route {self.path}")
+            length = int(self.headers.get("Content-Length", 0))
+            form = _fields(
+                self.headers.get("Content-Type", ""), self.rfile.read(length)
+            )
+            if "file" not in form:
+                return self._error(400, "multipart field `file` missing")
+
+            def text(key: str) -> str:
+                return form.get(key, [b""])[0].decode().strip()
+
+            kind = text("response_format") or "json"
+            diarize = kind == "diarized_json"
+            try:
+                began = time.monotonic()
+                audio = decoded(form["file"][0])
+                segments, info = ears.transcribe(
+                    audio, text("language"), text("prompt"), diarize
+                )
+                if diarize:
+                    heard = time.monotonic()
+                    named = [
+                        (
+                            name.decode(),
+                            decoded(base64.b64decode(url.split(b",", 1)[1])),
+                        )
+                        for name, url in zip(
+                            form.get("known_speaker_names[]", []),
+                            form.get("known_speaker_references[]", []),
+                            strict=True,
+                        )
+                    ]
+                    rows = ears.diarized(audio, segments, named)
+                    voices = sorted({r["speaker"] for r in rows})
+                    print(
+                        f"{info.duration:.0f} s diarized: words in {heard - began:.0f} s,"
+                        f" voices in {time.monotonic() - heard:.0f} s: {', '.join(voices)}",
+                        flush=True,
+                    )
+                else:
+                    rows = [
+                        {
+                            "start": s.start,
+                            "end": s.end,
+                            "text": s.text.strip(),
+                            "avg_logprob": s.avg_logprob,
+                            "no_speech_prob": s.no_speech_prob,
+                        }
+                        for s in segments
+                    ]
+            except (Refused, ValueError) as e:
+                return self._error(400, str(e))
+            except Exception as e:  # noqa: BLE001
+                return self._error(500, f"{type(e).__name__}: {e}")
+            for i, r in enumerate(rows):
+                r["id"] = i
+            joined = " ".join(r["text"] for r in rows)
+            if kind == "text":
+                return self._send(200, joined.encode(), "text/plain; charset=utf-8")
+            out: dict[str, Any] = {"text": joined, "model": ears.name}
+            if kind in ("verbose_json", "diarized_json"):
+                out |= {
+                    "task": "transcribe",
+                    "language": info.language,
+                    "duration": info.duration,
+                    "segments": rows,
+                }
+            self._send(200, json.dumps(out, ensure_ascii=False).encode())
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--model", required=True, help="a faster-whisper model: HF repo id or dir"
+    )
+    parser.add_argument(
+        "--diarization",
+        default="",
+        help="a pyannote pipeline for diarized_json: HF repo id or dir",
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--compute-type", default="float16")
+    args = parser.parse_args()
+    if args.device == "cuda":
+        _with_cuda_libs()
+    ears = Ears(args.model, args.device, args.compute_type, args.diarization)
+    server = HTTPServer((args.host, args.port), _handler(ears))
+    print(f"whisper-server: {args.model} at http://{args.host}:{args.port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
