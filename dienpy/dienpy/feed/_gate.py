@@ -8,7 +8,7 @@ judged against what the job will consume (`need`), the weekly ones against a cei
 import datetime
 from dataclasses import dataclass
 
-from moac.usage import Window
+from moac.usage import Window, applies
 
 
 _CEILING = 97.0
@@ -35,10 +35,6 @@ class Verdict:
     def wake_at(self) -> datetime.datetime | None:
         resets = [w.resets_at for w in self.blockers if w.resets_at]
         return min(resets) if resets else None
-
-
-def applies(w: Window, model: str) -> bool:
-    return not w.model or w.model.lower() in model.lower()
 
 
 def load(w: Window, need: float) -> float:

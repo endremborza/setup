@@ -2,6 +2,7 @@
 
 import datetime
 import os
+import re
 import select
 import sys
 import termios
@@ -27,6 +28,10 @@ _WEEK = 7 * 24 * 3600
 _SPANS = {"session": 5 * 3600, "weekly_all": _WEEK, "weekly_scoped": _WEEK}
 _BAR_WIDTH = 40
 _TRACK = "─"
+# what a claude call stopped by a usage limit says
+LIMIT_HINT = re.compile(
+    r"usage limit|limit reached|hit your .*limit|rate limited", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,11 @@ class Window:
         now = datetime.datetime.now(datetime.timezone.utc)
         elapsed = span - (self.resets_at - now).total_seconds()
         return max(0.0, min(100.0, elapsed / span * 100))
+
+
+def applies(w: Window, model: str) -> bool:
+    """A scoped window (Fable's) applies to a model whose id carries its name; the rest to all."""
+    return not w.model or w.model.lower() in model.lower()
 
 
 def get_usage(creds_path: Path | None = None) -> dict:

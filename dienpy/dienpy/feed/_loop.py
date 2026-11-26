@@ -24,7 +24,7 @@ from pathlib import Path
 import moac
 from moac import _prompt_file, models
 from moac import run as _airun
-from moac.usage import Window, windows
+from moac.usage import LIMIT_HINT, Window, applies, windows
 
 from ..hunks import _cache as _regroup
 from ..hunks import _config as _regroup_config
@@ -34,9 +34,6 @@ from ._queue import Candidate, RepoQueue, UsageFn
 _RESUME_PROMPT = (
     "The session was interrupted by a usage limit and has been resumed. "
     "Continue where you left off: finish the task and its closing steps, then give the final report."
-)
-_LIMIT_HINT = re.compile(
-    r"usage limit|limit reached|hit your .*limit|rate limited", re.IGNORECASE
 )
 _MIN_SLEEP = 30
 # a reset stamp that moved by less than this is the same window (api timestamp jitter)
@@ -185,10 +182,10 @@ def _limited(outcome: moac.Outcome, ws: list[Window], model: str) -> Window | No
     model, or the session window when the cli said so."""
     if outcome.ok:
         return None
-    full = [w for w in ws if _gate.applies(w, model) and w.percent >= 100]
+    full = [w for w in ws if applies(w, model) and w.percent >= 100]
     if full:
         return full[0]
-    if _LIMIT_HINT.search(outcome.result):
+    if LIMIT_HINT.search(outcome.result):
         return _session(ws) or Window("session", 100.0, None)
     return None
 
