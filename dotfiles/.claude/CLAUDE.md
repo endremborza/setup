@@ -54,6 +54,7 @@ A directory of data outside a repo (a dataset, a bench corpus, a game library, a
 - Optimize only after identifying a bottleneck.
 - Avoid premature abstraction, but do strive to find the ideal one. This is also an issue where clarifying questions are encouraged.
 - If introducing a dependency, explain why it is superior to a small custom implementation.
+- When a tool or pipeline that is expected to work fails (a sync, a timer, a script), diagnose and fix that one first; never route around it with a different tool before the failure is understood.
 
 
 # Coding
