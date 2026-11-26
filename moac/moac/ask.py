@@ -8,7 +8,7 @@ from typing import Annotated, Any
 from protocli import FILES
 
 from . import _profiles
-from ._account import AccountName
+from ._account import SendAccount
 from ._backend import Effort, Need, resolve
 from ._transport import send
 from .models import Target
@@ -49,7 +49,7 @@ def main(
     cwd: Annotated[str, FILES] = "",
     image: list[str] = [],
     envelope: bool = False,
-    account: AccountName = "",
+    account: SendAccount = "",
 ) -> None:
     """Ask one prompt and print the reply: the captured call (`moac.send`) as a command.
 
@@ -61,6 +61,7 @@ def main(
     profile's. --envelope prints one JSON
     object instead: the profile, backend kind and effort, the call's usage (the model that
     answered, tokens, usd, seconds taken) and the reply.
+    --account any takes the first account, default first, that has usage left.
     A profile that cannot serve the call is refused before anything is sent.
     """
     prompt = read_prompt(file, raw)

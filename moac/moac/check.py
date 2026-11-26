@@ -9,7 +9,7 @@ from typing import Any
 from dienraw.out import table
 
 from . import _account, _profiles, _serve
-from ._backend import LOGIN
+from ._backend import LOGIN, SPEECH
 from ._profiles import ProfileName
 
 _ADC = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
@@ -18,7 +18,7 @@ _ADC = Path.home() / ".config" / "gcloud" / "application_default_credentials.jso
 def _check_openai(spec: dict[str, Any]) -> str | None:
     import requests
 
-    url = str(spec.get("url", "")).replace("/chat/completions", "/models")
+    url = _serve.models_url(spec)
     try:
         r = requests.get(url, timeout=5)
     except requests.RequestException as e:
@@ -49,7 +49,12 @@ def _check_cli(spec: dict[str, Any]) -> str | None:
     return None
 
 
-_CHECKS = {"openai": _check_openai, "api": _check_api, "cli": _check_cli}
+_CHECKS = {
+    "openai": _check_openai,
+    SPEECH: _check_openai,
+    "api": _check_api,
+    "cli": _check_cli,
+}
 
 
 def main(profile: ProfileName | None = None) -> None:

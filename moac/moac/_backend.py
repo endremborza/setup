@@ -39,11 +39,14 @@ class Need:
     tools: tuple[str, ...] = ()
     effort: str = ""  # "" = the backend's default, no thinking config passed
     timeout: int = _TIMEOUT
-    account: str = ""  # "" = MOAC_ACCOUNT, then the configured default
+    # "" = MOAC_ACCOUNT, then the configured default; ANY = the first in order with usage left
+    account: str = ""
     # cli: customizations off, Claude Code's prompt replaced; openai and api carry nothing else
     isolated: bool = False
     # pictures sent with the prompt
     images: bool = False
+    # speech in, text out: only a speech backend serves it, and a speech backend serves nothing else
+    audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,7 +93,21 @@ class Cli:
     tool: str = field(default="", compare=False)
 
 
-Backend = Openai | Api | Cli
+@dataclass(frozen=True)
+class Speech:
+    """OpenAI-compatible speech-to-text endpoint (`/v1/audio/transcriptions`) that takes no
+    key: a whisper server on this machine, or a tunneled remote."""
+
+    url: str
+    model: str = ""
+    timeout: int = _TIMEOUT
+    # the profile and tool key `resolve` built it for, which the ledger records
+    profile: str = field(default="", compare=False)
+    tool: str = field(default="", compare=False)
+
+
+Backend = Openai | Api | Cli | Speech
+SPEECH = "speech"
 
 
 def resolve(tool: str, need: Need, profile: str = "") -> Backend:
@@ -112,19 +129,23 @@ def resolve(tool: str, need: Need, profile: str = "") -> Backend:
     def refuse(what: str) -> SystemExit:
         return SystemExit(f"profile '{name}' ({kind}) cannot serve '{tool}': {what}")
 
+    if need.audio and kind != SPEECH:
+        raise refuse("no audio input (a speech profile transcribes)")
+    if kind == SPEECH and not need.audio:
+        raise refuse("a speech profile only transcribes audio")
     if need.account and kind != "cli":
         raise refuse(f"no accounts ({need.account} requested)")
     if need.images and kind == "api":
         raise refuse("no image input on an api backend")
     if need.tools and kind != "cli":
         raise refuse(f"no repo tool access ({', '.join(need.tools)} requested)")
-    if kind == "openai":
+    if kind in ("openai", SPEECH):
         if effort:
-            raise refuse("no effort control on an openai endpoint")
+            raise refuse(f"no effort control on an {kind} endpoint")
         url = spec.get("url")
         if not url:
-            raise SystemExit(f"profile '{name}': openai backend needs a url")
-        return Openai(
+            raise SystemExit(f"profile '{name}': {kind} backend needs a url")
+        return (Speech if kind == SPEECH else Openai)(
             url=url,
             model=spec.get("model", ""),
             timeout=timeout,
@@ -150,7 +171,8 @@ def resolve(tool: str, need: Need, profile: str = "") -> Backend:
                 f"profile '{name}': invalid permission_mode '{mode}' "
                 f"(one of: {', '.join(PERMISSION_MODES)})"
             )
-        _account.get(need.account)
+        if need.account != _account.ANY:
+            _account.get(need.account)
         return Cli(
             model=spec.get("model", name),
             auth=auth,

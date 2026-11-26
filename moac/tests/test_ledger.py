@@ -6,7 +6,7 @@ import json
 import pytest
 import requests
 
-from moac import Api, Need, Openai, resolve, send
+from moac import Api, Need, Openai, Segment, resolve, send, transcribe
 from moac import _ledger, _profiles, _serve
 from moac import ledger as ledger_cmd
 from moac import profiles as profiles_cmd
@@ -116,3 +116,80 @@ def test_profiles_say_what_serves_one_and_whether_it_is_up(
     monkeypatch.setattr(_serve, "reports", lambda spec: {"ctx": 4096, "vision": True})
     profiles_cmd.main()
     assert "up ctx=4096 vision=True" in capsys.readouterr().out
+
+
+def test_a_transcription_is_segments_and_a_ledger_row_with_its_audio_length(
+    monkeypatch,
+) -> None:
+    _profiles.PATH.write_text(
+        '[profile.ears]\nkind = "speech"\nurl = "http://localhost:9/v1/audio/transcriptions"\n'
+    )
+    posted: list[dict] = []
+
+    class Heard:
+        ok = True
+
+        def json(self) -> dict:
+            segment = {"start": 0.5, "end": 2.0, "text": " Gurulj kezdeményezést! "}
+            return {
+                "model": "whisper-x",
+                "language": "hu",
+                "duration": 3.0,
+                "segments": [segment],
+            }
+
+    def post(url, files, data, timeout):
+        posted.append(data)
+        return Heard()
+
+    monkeypatch.setattr(requests, "post", post)
+    heard = transcribe(
+        resolve("listen", Need(audio=True), profile="ears"), b"RIFF", language="hu"
+    )
+    assert heard.segments == (Segment(0.5, 2.0, "Gurulj kezdeményezést!"),)
+    assert dict(posted[0]) == {"language": "hu", "response_format": "verbose_json"}
+    (row,) = _ledger.rows()
+    assert (row["kind"], row["model"], row["audio_seconds"]) == (
+        "speech",
+        "whisper-x",
+        3.0,
+    )
+    assert "Gurulj" not in json.dumps(row)
+
+
+def test_a_diarized_transcription_sends_the_named_voices_and_returns_speakers(
+    monkeypatch, tmp_path
+) -> None:
+    _profiles.PATH.write_text(
+        '[profile.ears]\nkind = "speech"\nurl = "http://localhost:9/v1/audio/transcriptions"\n'
+    )
+    clip = tmp_path / "mark.wav"
+    clip.write_bytes(b"RIFF")
+    posted: list[list] = []
+
+    class Heard:
+        ok = True
+
+        def json(self) -> dict:
+            segments = [
+                {"start": 0.0, "end": 1.0, "text": "Dobj!", "speaker": "Márk"},
+                {"start": 1.2, "end": 2.0, "text": "Húsz.", "speaker": "A"},
+            ]
+            return {"duration": 2.0, "segments": segments}
+
+    def post(url, files, data, timeout):
+        posted.append(data)
+        return Heard()
+
+    monkeypatch.setattr(requests, "post", post)
+    heard = transcribe(
+        resolve("listen", Need(audio=True), profile="ears"),
+        b"OggS",
+        diarize=True,
+        speakers=[("Márk", clip)],
+    )
+    assert [s.speaker for s in heard.segments] == ["Márk", "A"]
+    sent = dict(posted[0])
+    assert sent["response_format"] == "diarized_json"
+    assert sent["known_speaker_names[]"] == "Márk"
+    assert sent["known_speaker_references[]"].startswith("data:audio/")

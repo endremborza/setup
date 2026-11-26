@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from moac._backend import Api, Cli, Need, Openai, resolve
+from moac._backend import Api, Cli, Need, Openai, Speech, resolve
 from moac.run import _UNATTENDED_TIMEOUT, backend
 
 from moac import _cache, _profiles, models
@@ -20,6 +20,10 @@ model = "qwen"
 kind = "api"
 model = "claude-opus-5"
 effort = "medium"
+
+[profile.ears]
+kind = "speech"
+url = "http://localhost:9998/v1/audio/transcriptions"
 
 [profile.slow]
 kind = "cli"
@@ -87,6 +91,9 @@ def test_resolve_builds_each_kind(config) -> None:
     assert resolve("x", Need(effort="xhigh"), profile="slow") == Cli(
         model="opus", effort="xhigh", timeout=1800
     )
+    assert resolve("x", Need(audio=True), profile="ears") == Speech(
+        url="http://localhost:9998/v1/audio/transcriptions"
+    )
 
 
 def test_unknown_profile_is_bare_cli_model(config) -> None:
@@ -113,6 +120,8 @@ def test_capability_mismatches_refuse_loudly(config) -> None:
     assert "invalid effort" in _refused(
         lambda: resolve("x", Need(effort="ultracode"), profile="slow")
     )
+    assert "audio" in _refused(lambda: resolve("x", Need(audio=True), profile="tunnel"))
+    assert "transcribes" in _refused(lambda: resolve("x", Need(), profile="ears"))
 
 
 def test_bad_specs_refuse_loudly(config) -> None:

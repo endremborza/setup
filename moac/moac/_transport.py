@@ -24,6 +24,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,7 +33,8 @@ from dataclasses import dataclass
 from typing import IO, Any
 
 from . import _account, _ledger, _stream
-from ._backend import GEMINI_BUDGETS, LOGIN, Api, Backend, Cli, Openai
+from . import usage as _usage
+from ._backend import GEMINI_BUDGETS, LOGIN, Api, Backend, Cli, Openai, Speech
 
 # the outcome subtype of a run `supervise` had to kill
 TIMEOUT = "timeout"
@@ -62,6 +64,43 @@ class Reply:
     usage: Usage
 
 
+@dataclass(frozen=True)
+class Segment:
+    """A stretch of speech, in seconds from the start of the audio sent; `speaker` only from a
+    diarized call."""
+
+    start: float
+    end: float
+    text: str
+    speaker: str = ""
+
+
+@dataclass(frozen=True)
+class Transcript:
+    segments: tuple[Segment, ...]
+    language: str
+    usage: Usage
+
+
+def _ledgered(
+    backend: Backend, start: float, usage: Usage, error: str = "", **fields: Any
+) -> Usage:
+    """`usage` with the call's seconds since `start`, after writing its ledger row."""
+    usage = dataclasses.replace(usage, seconds=round(time.monotonic() - start, 3))
+    _ledger.record(
+        {
+            "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+            "tool": backend.tool,
+            "profile": backend.profile,
+            "kind": type(backend).__name__.lower(),
+            **dataclasses.asdict(usage),
+            **fields,
+            **({"error": error[:200]} if error else {}),
+        }
+    )
+    return usage
+
+
 def send(
     backend: Backend,
     system: str,
@@ -75,24 +114,33 @@ def send(
 ) -> Reply:
     """One captured call, written to the ledger whether it answered or failed. `images` are
     picture files sent with the prompt, which an openai endpoint and the claude CLI take."""
+    if isinstance(backend, Speech):
+        raise SystemExit(
+            f"profile '{backend.profile}' is a speech profile: moac.transcribe"
+        )
+    if isinstance(backend, Cli) and backend.account == _account.ANY:
+        return _send_any(
+            backend,
+            system,
+            user,
+            schema=schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            cwd=cwd,
+            images=images,
+        )
     start = time.monotonic()
 
     def ledger(usage: Usage, error: str = "") -> Usage:
-        usage = dataclasses.replace(usage, seconds=round(time.monotonic() - start, 3))
-        _ledger.record(
-            {
-                "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
-                "tool": backend.tool,
-                "profile": backend.profile,
-                "kind": type(backend).__name__.lower(),
-                **dataclasses.asdict(usage),
-                "schema": schema is not None,
-                "images": len(images),
-                "cwd": cwd or os.getcwd(),
-                **({"error": error[:200]} if error else {}),
-            }
+        return _ledgered(
+            backend,
+            start,
+            usage,
+            error,
+            schema=schema is not None,
+            images=len(images),
+            cwd=cwd or os.getcwd(),
         )
-        return usage
 
     try:
         if isinstance(backend, Openai):
@@ -113,9 +161,110 @@ def send(
     return Reply(value, ledger(usage))
 
 
+# how long an account stays skipped when the cli said it hit a limit but no window reads full
+_RECHECK = datetime.timedelta(minutes=10)
+
+
+def _send_any(backend: Cli, system: str, user: str, **options: Any) -> Reply:
+    """`send` on the first account in `_account.order()` that has usage left for the model. A
+    call a usage limit stops marks its account for the model until the latest full window
+    applying to it resets, else for `_RECHECK`, and the next account is tried; each attempt has
+    its ledger row."""
+    stopped: list[str] = []
+    for name in _account.order():
+        until = _account.limited(name, backend.model)
+        if until is None:
+            try:
+                return send(
+                    dataclasses.replace(backend, account=name), system, user, **options
+                )
+            except SystemExit as e:
+                if not _usage.LIMIT_HINT.search(str(e)):
+                    raise
+            until = _reset(name, backend.model)
+            _account.limit(name, backend.model, until)
+        stopped.append(f"{name} until {until.astimezone():%a %H:%M}")
+    raise SystemExit("every account is at a usage limit: " + ", ".join(stopped))
+
+
+def _reset(account: str, model: str) -> datetime.datetime:
+    """When the latest full window applying to `model` resets; `_RECHECK` from now when none
+    reads full or the account's usage cannot be read."""
+    import requests
+
+    try:
+        windows = _usage.windows(_account.get(account).credentials)
+    except (requests.RequestException, OSError, SystemExit) as e:
+        print(f"moac: usage of '{account}' unread ({e})", file=sys.stderr)
+        windows = []
+    full = [
+        w.resets_at
+        for w in windows
+        if w.resets_at and w.percent >= 100 and _usage.applies(w, model)
+    ]
+    return max(full, default=datetime.datetime.now(datetime.UTC) + _RECHECK)
+
+
+def transcribe(
+    backend: Speech,
+    audio: bytes,
+    *,
+    filename: str = "audio.wav",
+    language: str = "",
+    prompt: str = "",
+    diarize: bool = False,
+    speakers: Sequence[tuple[str, str | os.PathLike[str]]] = (),
+) -> Transcript:
+    """One captured speech-to-text call over `audio` (a whole file's bytes, any format the
+    endpoint decodes), ledgered like `send` with the audio's length; `language` empty lets the
+    model detect it, `prompt` biases its spelling of names and rare words. `diarize` asks who
+    spoke each segment (OpenAI's `diarized_json`): a voice matching one of `speakers`, pairs of
+    a name and a short clip file of that voice (a name may come with several), is given that
+    name, any other a letter."""
+    if speakers and not diarize:
+        raise ValueError("speakers name the voices of a diarized call")
+    start = time.monotonic()
+    fields = [
+        ("model", backend.model),
+        ("language", language),
+        ("prompt", prompt),
+        ("response_format", "diarized_json" if diarize else "verbose_json"),
+        ("chunking_strategy", "auto" if diarize else ""),
+    ]
+    for name, clip in speakers:
+        kind, data = _inline(clip)
+        fields += [
+            ("known_speaker_names[]", name),
+            ("known_speaker_references[]", f"data:{kind};base64,{data}"),
+        ]
+    try:
+        r = _post(
+            backend.url,
+            backend.timeout,
+            files={"file": (filename, audio)},
+            data=[(k, v) for k, v in fields if v],
+        )
+    except SystemExit as e:
+        _ledgered(backend, start, Usage(model=backend.model), str(e))
+        raise
+    out = r.json()
+    usage = Usage(model=out.get("model") or backend.model)
+    segments = tuple(
+        Segment(
+            float(s["start"]), float(s["end"]), s["text"].strip(), s.get("speaker", "")
+        )
+        for s in out.get("segments") or ()
+    )
+    return Transcript(
+        segments,
+        out.get("language", language),
+        _ledgered(backend, start, usage, audio_seconds=out.get("duration")),
+    )
+
+
 def _inline(path: str | os.PathLike[str]) -> tuple[str, str]:
-    """A picture file's media type and its bytes in base64; a file without a known extension is
-    taken for a PNG."""
+    """A file's media type and its bytes in base64; a file without a known extension is taken
+    for a PNG."""
     kind = mimetypes.guess_type(os.fspath(path))[0] or "image/png"
     with open(path, "rb") as f:
         return kind, base64.b64encode(f.read()).decode()
@@ -168,8 +317,6 @@ def _send_openai(
     temperature: float,
     images: Sequence[str | os.PathLike[str]] = (),
 ) -> tuple[str | dict, Usage]:
-    import requests
-
     messages: list[dict[str, Any]] = (
         [{"role": "system", "content": system}] if system else []
     )
@@ -189,13 +336,7 @@ def _send_openai(
             "type": "json_schema",
             "json_schema": {"name": "out", "schema": schema, "strict": True},
         }
-    try:
-        r = requests.post(backend.url, json=body, timeout=backend.timeout)
-    except requests.RequestException as e:
-        raise SystemExit(f"endpoint {backend.url} unreachable: {e}")
-    if not r.ok:
-        raise SystemExit(f"endpoint error {r.status_code}: {_openai_error(r)}")
-    out = r.json()
+    out = _post(backend.url, backend.timeout, json=body).json()
     content = (out["choices"][0]["message"].get("content") or "").strip()
     if not content:
         raise SystemExit("empty reply from endpoint")
@@ -214,6 +355,19 @@ def _send_openai(
         return json.loads(content), usage
     except json.JSONDecodeError:
         raise SystemExit(f"endpoint returned non-JSON despite schema: {content[:400]}")
+
+
+def _post(url: str, timeout: int, **body: Any) -> Any:
+    """An OpenAI-compatible endpoint's answer; unreachable or an error status is a SystemExit."""
+    import requests
+
+    try:
+        r = requests.post(url, timeout=timeout, **body)
+    except requests.RequestException as e:
+        raise SystemExit(f"endpoint {url} unreachable: {e}")
+    if not r.ok:
+        raise SystemExit(f"endpoint error {r.status_code}: {_openai_error(r)}")
+    return r
 
 
 def _openai_error(r) -> str:

@@ -1,11 +1,18 @@
-"""Accounts: one claude config directory each, so several logins stay signed in side by side."""
+"""Accounts: one claude config directory each, so several logins stay signed in side by side.
 
+`ANY` in place of a name lets a captured call take the first account in `order()` that has
+usage left; `limit` records one that ran out for a model until its window resets.
+"""
+
+import datetime
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
+from dienraw.toml import write_atomic
 from protocli import Complete
 
 from . import _profiles
@@ -13,6 +20,8 @@ from . import _profiles
 ENV_VAR = "MOAC_ACCOUNT"
 CONFIG_DIR_VAR = "CLAUDE_CONFIG_DIR"
 IMPLICIT = "default"
+ANY = "any"
+LIMITS = Path.home() / ".local" / "state" / "moac" / "limits.json"
 _HOME_DIR = Path.home() / ".claude"
 _CREDENTIALS = ".credentials.json"
 _SHARED = ("CLAUDE.md", "AGENTS.md", "settings.json", "skills", "plugins")
@@ -65,6 +74,8 @@ def names() -> list[str]:
 
 
 AccountName = Annotated[str, Complete(names)]
+# a captured call (`send`) also takes `ANY`
+SendAccount = Annotated[str, Complete(lambda: [*names(), ANY])]
 
 
 def default_name() -> str:
@@ -75,6 +86,10 @@ def default_name() -> str:
 def get(name: str = "") -> Account:
     """`name`, else `MOAC_ACCOUNT`, else the configured default; an unknown one is refused."""
     chosen = name or os.environ.get(ENV_VAR) or default_name()
+    if chosen == ANY:
+        raise SystemExit(
+            f"account '{ANY}' picks one per captured call (`send`); a session runs on one account"
+        )
     known = accounts()
     if chosen not in known:
         raise SystemExit(
@@ -92,3 +107,32 @@ def prepare(account: Account) -> None:
         source, link = _HOME_DIR / name, account.config_dir / name
         if source.exists() and not link.exists() and not link.is_symlink():
             link.symlink_to(source)
+
+
+def order() -> list[str]:
+    """The order `ANY` walks: `default_account` first, then the others as declared."""
+    first = default_name()
+    return [first, *(n for n in accounts() if n != first)]
+
+
+def _limits() -> dict[str, dict[str, str]]:
+    try:
+        return json.loads(LIMITS.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def limited(name: str, model: str) -> datetime.datetime | None:
+    """When the usage window that stopped `name` for `model` resets, while that is still ahead."""
+    raw = _limits().get(name, {}).get(model)
+    until = datetime.datetime.fromisoformat(raw) if raw else None
+    return until if until and until > datetime.datetime.now(datetime.UTC) else None
+
+
+def limit(name: str, model: str, until: datetime.datetime) -> None:
+    """Marks `name` stopped for `model` until `until`; a mark one model earned leaves the
+    others' calls to try the account."""
+    marks = _limits()
+    marks[name] = {**marks.get(name, {}), model: until.isoformat()}
+    LIMITS.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(LIMITS, json.dumps(marks))
