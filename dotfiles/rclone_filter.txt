@@ -8,6 +8,7 @@ htmlcov/
 .pytest_cache/
 
 target/
+.lake/
 build/
 _build/
 
