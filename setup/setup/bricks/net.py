@@ -8,6 +8,8 @@ from setup.util import (
     apt_install,
     download,
     dpkg_check,
+    fetch,
+    link_bin,
     pinned_check,
     run_cmd,
     write_system_file,
@@ -47,6 +49,26 @@ APT::Periodic::Unattended-Upgrade "1";
 @brick(profile="wg", name="wireguard", check="command -v wg")
 def install_wireguard() -> None:
     apt_install(["wireguard"])
+
+
+# Userspace WireGuard exposed as a local proxy: a tunnel that leaves the
+# host's routes, DNS and firewall untouched.
+_WIREPROXY_TAG = _v("wireproxy")
+
+
+@brick(
+    profile="dev",
+    name="wireproxy",
+    check=pinned_check("wireproxy --version", _WIREPROXY_TAG),
+)
+def install_wireproxy() -> None:
+    dest = ONSET_PATH / f"wireproxy-{number(_WIREPROXY_TAG)}"
+    fetch(
+        "https://github.com/windtf/wireproxy/releases/download/"
+        f"{_WIREPROXY_TAG}/wireproxy_linux_amd64.tar.gz",
+        dest,
+    )
+    link_bin(dest / "wireproxy")
 
 
 # Config (/etc/caddy/Caddyfile) and service state are the fleet controller's
