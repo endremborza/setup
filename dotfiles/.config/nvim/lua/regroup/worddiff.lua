@@ -5,18 +5,19 @@ local ns = vim.api.nvim_create_namespace('regroup.worddiff')
 -- a block whose sides share less than this fraction of their bytes is a rewrite, left unmarked
 local MIN_SHARED = 0.5
 
--- words (UTF-8 letters included) and single punctuation marks; whitespace only separates them,
--- so a whitespace-only edit marks no words and the gap between two changed words is marked with them
-local function tokenize(lines, first)
+-- words (UTF-8 letters included) and single punctuation marks of the 1-based `rows`; whitespace
+-- only separates them, so a whitespace-only edit marks no words and the gap between two changed
+-- words is marked with them
+local function tokenize(lines, rows)
   local toks = { text = {}, row = {}, s = {}, e = {}, bytes = 0 }
-  for r = first, first + #lines - 1 do
-    local line, i = lines[r - first + 1], 2
+  for _, r in ipairs(rows) do
+    local line, i = lines[r], 2
     while true do
       local s = line:find('%S', i)
       if not s then break end
       local e = select(2, line:find('^[%w_\128-\255]+', s)) or s
       local n = #toks.text + 1
-      toks.text[n], toks.row[n], toks.s[n], toks.e[n] = line:sub(s, e), r, s - 1, e
+      toks.text[n], toks.row[n], toks.s[n], toks.e[n] = line:sub(s, e), r - 1, s - 1, e
       toks.bytes = toks.bytes + e - s + 1
       i = e + 1
     end
@@ -40,6 +41,7 @@ local function spans(toks, from, count, hl, out)
 end
 
 local function mark_block(buf, del, add)
+  if #del.text == 0 or #add.text == 0 then return end
   local changed = {}
   local diff = vim.text.diff(table.concat(del.text, '\n') .. '\n', table.concat(add.text, '\n') .. '\n',
     { result_type = 'indices', algorithm = 'histogram' })
@@ -49,10 +51,26 @@ local function mark_block(buf, del, add)
       + spans(add, d[3], d[4], 'DiffAdd', changed)
   end
   local total = del.bytes + add.bytes
-  if total == 0 or (total - changed_bytes) / total < MIN_SHARED then return end
+  if (total - changed_bytes) / total < MIN_SHARED then return end
   for _, m in ipairs(changed) do
     vim.api.nvim_buf_set_extmark(buf, ns, m.row, m.s, { end_col = m.e, hl_group = m.hl })
   end
+end
+
+-- the rows from `r` on that start with `c`, stepping over `\ No newline at end of file`
+-- markers, and the first row past them
+local function run(lines, r, c)
+  local rows = {}
+  while lines[r] do
+    local m = lines[r]:sub(1, 1)
+    if m == c then
+      table.insert(rows, r)
+    elseif m ~= '\\' then
+      break
+    end
+    r = r + 1
+  end
+  return rows, r
 end
 
 -- Marks the changed words of every removed/added line pair in a unified diff buffer.
@@ -69,16 +87,13 @@ function M.highlight(buf)
       in_hunk = false
     end
     if in_hunk and c == '-' then
-      local d = r
-      while lines[d + 1] and lines[d + 1]:sub(1, 1) == '-' do d = d + 1 end
-      local a = d
-      while lines[a + 1] and lines[a + 1]:sub(1, 1) == '+' do a = a + 1 end
-      if a > d then
-        mark_block(buf, tokenize(vim.list_slice(lines, r, d), r - 1), tokenize(vim.list_slice(lines, d + 1, a), d))
-      end
-      r = a
+      local del, add
+      del, r = run(lines, r, '-')
+      add, r = run(lines, r, '+')
+      if #add > 0 then mark_block(buf, tokenize(lines, del), tokenize(lines, add)) end
+    else
+      r = r + 1
     end
-    r = r + 1
   end
 end
 
