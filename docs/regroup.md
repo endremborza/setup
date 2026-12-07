@@ -31,7 +31,7 @@ dienpy hunks patch move <hunk-id …> <patch>
 dienpy hunks graveyard list [--json]       buried patches and surviving leftovers, by hash
 dienpy hunks graveyard restore|drop <hash>
 dienpy hunks branch new <name> [patch …] [--worktree]
-dienpy hunks branch land [name] [--onto B] [--split [granularity]] [--message M]
+dienpy hunks branch land [name] [--onto B] [--split loose|normal|granular] [--message M] [--auth login|env]
 dienpy hunks branch show [name] [--archived] [--json]
 dienpy hunks branch checkout <name>
 dienpy hunks branch drop <name>
