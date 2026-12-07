@@ -120,7 +120,7 @@ Lives at `dotfiles/.config/nvim/init.lua`. Uses lazy.nvim + mason + mason-lspcon
 - **conform.nvim**: `lsp_fallback` → `lsp_format = "fallback"`. `ruff_fix` → `ruff_format`.
 - **Slow rust file opens**: default `root_dir` runs `rustc --print sysroot` synchronously. Fix with custom `root_dir` using `Cargo.lock` + cache.
 - **Fugitive diff slowness**: (1) `vim.lsp.start` override, (2) custom `root_dir`, (3) nvim-ufo returns `''` for non-file buffers.
-- **diffopt**: `algorithm:patience,linematch:20` — default `linematch:40` is expensive.
+- **diffopt**: `algorithm:histogram,linematch:20` — default `linematch:40` is expensive.
 
 ### dienpy nvim tools
 
