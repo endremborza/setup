@@ -92,7 +92,9 @@ function M.open(opts)
     previewer = opts.preview and previewers.new_buffer_previewer {
       title = opts.preview_title,
       define_preview = function(self, entry)
-        vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, opts.preview(entry.value))
+        -- a buffer line cannot hold a newline, and preview text (a model-written title or note) may
+        local lines = vim.split(table.concat(opts.preview(entry.value), '\n'), '\n', { plain = true })
+        vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
         vim.wo[self.state.winid].wrap = true
         vim.wo[self.state.winid].linebreak = true
         if opts.preview_ft then vim.bo[self.state.bufnr].filetype = opts.preview_ft end
