@@ -14,7 +14,7 @@ alias clfab="moac run --interactive fabx"
 alias pipecl="moac run opux"
 alias pipeclf="moac run fabx"
 
-alias gwc="watch -n 1 -c git -c color.status=always status"
+alias gwc="watch -n 1 -c git --no-optional-locks -c color.status=always status"
 alias datefmt="date +%Y-%m-%d-%H-%M-%S"
 alias dcuw="moac usage --w"
 alias hunks="dienpy hunks run opus normal explore"
