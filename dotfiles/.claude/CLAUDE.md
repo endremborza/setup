@@ -116,7 +116,7 @@ A directory of data outside a repo (a dataset, a bench corpus, a game library, a
 - The rs file structure:
   - Always pubs first of a certain kind of declaration
   - The general order
-        - imports
+	- imports
 		- std, ext, crate
 	- constants
 	- types
