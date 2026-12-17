@@ -35,4 +35,8 @@ LOGOS_ROOT = CENTERS["logos"]
 
 PAPERS_FOLIO_DIR = FOLIOS_DIR / "papers"
 
+# a dir per recording or session, beside the roster of voices: a dir of clips per name
+TRANSCRIPTS_DIR = DATA_DIR / "transcripts"
+VOICES_DIR = TRANSCRIPTS_DIR / "voices"
+
 LOGS_DIR = env_path("LOGS_DIR", str(SYNC_ROOT / "logs"))
