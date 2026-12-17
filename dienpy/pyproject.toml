@@ -8,6 +8,7 @@ dependencies = [
     "dienraw",
     "moac[api]",
     "setup",
+    "numpy>=2",
 ]
 
 [project.optional-dependencies]

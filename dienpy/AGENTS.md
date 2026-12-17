@@ -95,10 +95,15 @@ A job is one `moac.launch` with `unattended_suffix(commit)`, streamed to `$LOGS_
 
 The loop is a library: `feed.schedule(repos: list[RepoQueue], settings, usage=…)` and `feed.run_jobs(repo, jobs, settings, usage=…)`. A `RepoQueue` may carry its own `usage` source and a `wrap` template around `{cmd}` — that is how hypothalamus' `cril queue` runs a sandboxed repo's prompts inside `fleet env <env>` (`moac run --unattended [--commit] --timeout …`) gated on the sandbox identity's windows, so one loop serves both accounts.
 
+## `scribe`
+
+`dienpy scribe <recording> <out>` hears a recording: a dir of track files, named as `_speech.track_file` names them (`hyppy phone record` writes them). Each track's files are joined and diarized in one call through moac (the profile bound to the `scribe` tool, or `--profile`), its voices named from a roster of clips (`VOICES_DIR`, or `--voices`) and the rest lettered. The track whose file names leave the least wall clock unfilled sets the session clock, from the earliest file; every track is placed on it by correlating loudness envelopes window by window (`align`), which also follows audio a capture dropped without a gap of its own. A window that matches below `MIN_SCORE`, or holds less than `STEP` seconds of audio, keeps the offset before it. Out: `tracks.json` (each track's files, length, dropped seconds and offsets) and per track `hearings/<label>.json` and `hearings/<label>.txt`, a line per turn on the session clock. A track already heard is only placed again, unless `--again`. There is no reconcile: a reader reads every hearing of its stretch.
+
 ## Shared State
 
 - `constants.py` derives the canonical paths from `SYNC_ROOT` (default `$HOME/synced`), each through `env_path` so the matching `.vars` export wins — use these, don't hardcode paths
 - `_git.py` holds every git invocation in the ecosystem — `Repo(path)` bound to a repo, module-level `run`/`clone` for the repo-less calls; cril, hyppy and fleet import it rather than reaching for `subprocess`. `setup/` is the exception: it stays dependency-free because it runs before dienpy is installed
+- `_speech.py` is what `dienpy scribe` and hypothalamus' `hyppy phone` share: the audio formats (`RATE`, `STAMP`, a track file's name, opus and PCM through ffmpeg), the one diarized call over a whole file, the voice roster (`VOICES_DIR`) and a transcript's lines. It stays free of numpy, which only `scribe` loads
 - Per-module state files go under the relevant synced directory or `~/.config/`
 
 ## Environment

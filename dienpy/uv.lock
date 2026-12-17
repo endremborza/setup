@@ -283,6 +283,7 @@ source = { editable = "." }
 dependencies = [
     { name = "dienraw" },
     { name = "moac", extra = ["api"] },
+    { name = "numpy" },
     { name = "protocli" },
     { name = "requests" },
     { name = "rich" },
@@ -305,6 +306,7 @@ requires-dist = [
     { name = "dienraw", editable = "../dienraw" },
     { name = "kokoro-onnx", marker = "extra == 'tts'", specifier = ">=0.5.0" },
     { name = "moac", extras = ["api"], editable = "../moac" },
+    { name = "numpy", specifier = ">=2" },
     { name = "protocli", specifier = ">=0.2.0" },
     { name = "requests" },
     { name = "rich" },
