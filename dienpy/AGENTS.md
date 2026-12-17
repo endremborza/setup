@@ -34,7 +34,7 @@ Run `dienpy --help-all` for a full recursive listing: all dispatcher levels expa
 
    Reach for `argparse` directly only when the signature model can't express what you need (e.g. mutually exclusive groups, custom argument actions). For zero-arg leaves (`def main() -> None`), the dispatcher prints `Usage: ...` + the docstring on `--help`.
 3. **Completions belong on the parameter.** `Literal` fixes a closed set argparse enforces; `Complete` carries candidates computed only when the shell asks, and never enforced — an unknown value reaches `main` and is rejected there, with `main`'s own error. Export the alias next to the function it completes from (`moac.ProfileName`, `_config.Dim`, `_inventory.MachineName`) so every leaf spells it the same way; `Annotated[str, FILES]` requests native pathname completion.
-4. Fall back to `get_completions(args: list[str]) -> list[str]` only when candidates depend on *more than one* argument, or the leaf parses `sys.argv` itself — `hyppy vid night`'s subcommand state machine, not a value list.
+4. Fall back to `get_completions(args: list[str]) -> list[str]` only when candidates depend on *more than one* argument, or the leaf parses `sys.argv` itself — `hyppy vid night`'s subcommand state machine, not a value list. `args` are the words typed before the cursor, never the partial word under it, which the shell filters on.
 5. **No registration needed** — `Dispatcher.from_package` auto-discovers it.
 6. **First-letter rule**: `<name>` must start with a letter distinct from every other sibling so `<pkg> <letter><TAB>` completes in one keystroke.
 7. **Boundary check (dienpy only)**: if the module references personal paths, secrets, or `$HOME`-specific files, it belongs in `hyppy`, not here.
